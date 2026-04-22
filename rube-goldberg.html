@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>ルーブ・ゴールドバーグ装置</title>
+<style>
+  body { margin: 0; overflow: hidden; background: #0d1020; font-family: sans-serif; color: #fff; user-select: none; }
+  canvas { display: block; }
+  #toolbar {
+    position: fixed; top: 10px; left: 10px;
+    background: rgba(10,14,30,0.85); padding: 10px; border-radius: 10px;
+    backdrop-filter: blur(6px); display: flex; flex-direction: column; gap: 6px;
+    font-size: 13px; box-shadow: 0 4px 20px rgba(0,0,0,0.4);
+  }
+  #toolbar h3 { margin: 0 0 6px; font-size: 13px; color: #8cf; letter-spacing: 0.05em; }
+  .tool {
+    padding: 6px 10px; border-radius: 6px; cursor: pointer;
+    background: rgba(255,255,255,0.05); border: 1px solid transparent;
+    display: flex; align-items: center; gap: 8px; transition: 0.15s;
+  }
+  .tool:hover { background: rgba(255,255,255,0.12); }
+  .tool.active { background: rgba(120,180,255,0.2); border-color: #8cf; color: #bdf; }
+  .tool .key { color: #fc8; font-size: 11px; margin-left: auto; }
+  .swatch { width: 14px; height: 14px; border-radius: 3px; }
+  #help {
+    position: fixed; bottom: 10px; left: 10px;
+    background: rgba(10,14,30,0.7); padding: 10px 14px; border-radius: 8px;
+    font-size: 12px; line-height: 1.7; color: #ccc; backdrop-filter: blur(4px);
+    max-width: 320px;
+  }
+  #help .key { color: #fc8; font-weight: bold; }
+  #stats {
+    position: fixed; top: 10px; right: 10px;
+    background: rgba(10,14,30,0.7); padding: 8px 12px; border-radius: 8px;
+    font-size: 12px; color: #aaa; backdrop-filter: blur(4px);
+  }
+  #ghost { position: fixed; pointer-events: none; color: #fff; font-size: 11px; }
+</style>
+</head>
+<body>
+<div id="toolbar">
+  <h3>ツール</h3>
+  <div class="tool active" data-tool="ball"><div class="swatch" style="background:#ff6688"></div>ボール<span class="key">1</span></div>
+  <div class="tool" data-tool="box"><div class="swatch" style="background:#66ccff"></div>箱（動く）<span class="key">2</span></div>
+  <div class="tool" data-tool="ramp"><div class="swatch" style="background:#88ff88"></div>坂（固定）<span class="key">3</span></div>
+  <div class="tool" data-tool="platform"><div class="swatch" style="background:#ffcc55"></div>床（固定）<span class="key">4</span></div>
+  <div class="tool" data-tool="domino"><div class="swatch" style="background:#e0e0e0"></div>ドミノ<span class="key">5</span></div>
+  <div class="tool" data-tool="pinwheel"><div class="swatch" style="background:#cc99ff"></div>風車（軸付き）<span class="key">6</span></div>
+  <div class="tool" data-tool="drag"><div class="swatch" style="background:#888"></div>掴んで動かす<span class="key">7</span></div>
+  <div class="tool" data-tool="delete"><div class="swatch" style="background:#ff4444"></div>削除<span class="key">8</span></div>
+</div>
+
+<div id="help">
+  <div><span class="key">左クリック</span>：配置（坂/床/ドミノ列はドラッグ）</div>
+  <div><span class="key">Shift+クリック</span>：5個まとめて配置（ボール/ドミノ）</div>
+  <div><span class="key">Space</span>：一時停止／再開</div>
+  <div><span class="key">R</span>：全リセット　<span class="key">G</span>：重力 ON/OFF</div>
+  <div><span class="key">C</span>：動くものだけクリア</div>
+</div>
+
+<div id="stats">物体数: 0 | FPS: 0 | 状態: 実行中</div>
+<div id="ghost"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/matter-js@0.20.0/build/matter.min.js"></script>
+<script>
+const { Engine, Render, Runner, World, Bodies, Body, Composite, Constraint, Mouse, MouseConstraint, Events, Vector } = Matter;
+
+const engine = Engine.create();
+engine.gravity.y = 1;
+const world = engine.world;
+
+const render = Render.create({
+  element: document.body,
+  engine: engine,
+  options: {
+    width: window.innerWidth,
+    height: window.innerHeight,
+    wireframes: false,
+    background: '#0d1020',
+    pixelRatio: window.devicePixelRatio || 1,
+  }
+});
+Render.run(render);
+
+const runner = Runner.create();
+Runner.run(runner, engine);
+
+// ---------- 壁（画面外に落ちないように） ----------
+function createWalls() {
+  const w = window.innerWidth, h = window.innerHeight;
+  const opts = { isStatic: true, render: { fillStyle: '#1a1f3a' } };
+  return [
+    Bodies.rectangle(w / 2, h + 25, w * 2, 50, opts),     // 床
+    Bodies.rectangle(-25, h / 2, 50, h * 2, opts),        // 左壁
+    Bodies.rectangle(w + 25, h / 2, 50, h * 2, opts),     // 右壁
+    Bodies.rectangle(w / 2, -25, w * 2, 50, opts),        // 天井
+  ];
+}
+let walls = createWalls();
+World.add(world, walls);
+
+// ---------- ツール管理 ----------
+let currentTool = 'ball';
+const toolEls = document.querySelectorAll('.tool');
+toolEls.forEach(el => {
+  el.addEventListener('click', () => setTool(el.dataset.tool));
+});
+function setTool(t) {
+  currentTool = t;
+  toolEls.forEach(el => el.classList.toggle('active', el.dataset.tool === t));
+}
+
+// ---------- カラフルな色生成 ----------
+function randomColor(base) {
+  const palettes = {
+    ball:     ['#ff6688', '#ff8866', '#ffaa44', '#ff4488'],
+    box:      ['#66ccff', '#44aaff', '#6688ff', '#88ccee'],
+    ramp:     ['#88ff88', '#66dd66', '#44cc88', '#aaee66'],
+    platform: ['#ffcc55', '#ffaa33', '#ddbb44', '#ffdd77'],
+    domino:   ['#eeeeee', '#dddddd', '#ffffff', '#ccddee', '#ffddee', '#ddeeff'],
+    pinwheel: ['#cc99ff', '#aa77ee', '#bb88ff', '#dd99ee'],
+  };
+  const p = palettes[base] || ['#ffffff'];
+  return p[Math.floor(Math.random() * p.length)];
+}
+
+// ---------- 物体生成 ----------
+function addBall(x, y) {
+  const r = 14 + Math.random() * 8;
+  const b = Bodies.circle(x, y, r, {
+    restitution: 0.7, friction: 0.02, density: 0.002,
+    render: { fillStyle: randomColor('ball') },
+    label: 'dynamic',
+  });
+  World.add(world, b);
+  return b;
+}
+
+function addBox(x, y) {
+  const s = 26 + Math.random() * 12;
+  const b = Bodies.rectangle(x, y, s, s, {
+    restitution: 0.3, friction: 0.3,
+    render: { fillStyle: randomColor('box') },
+    label: 'dynamic',
+  });
+  World.add(world, b);
+  return b;
+}
+
+function addDomino(x, y) {
+  const b = Bodies.rectangle(x, y - 30, 10, 60, {
+    restitution: 0.0, friction: 0.4, density: 0.003,
+    render: { fillStyle: randomColor('domino') },
+    label: 'dynamic',
+  });
+  World.add(world, b);
+  return b;
+}
+
+function addRamp(x1, y1, x2, y2) {
+  const dx = x2 - x1, dy = y2 - y1;
+  const len = Math.max(40, Math.hypot(dx, dy));
+  const angle = Math.atan2(dy, dx);
+  const b = Bodies.rectangle((x1 + x2) / 2, (y1 + y2) / 2, len, 10, {
+    isStatic: true, angle: angle,
+    render: { fillStyle: randomColor('ramp') },
+    label: 'static',
+  });
+  World.add(world, b);
+  return b;
+}
+
+function addPlatform(x1, y1, x2, y2) {
+  const dx = x2 - x1, dy = y2 - y1;
+  const len = Math.max(40, Math.hypot(dx, dy));
+  const angle = Math.atan2(dy, dx);
+  const b = Bodies.rectangle((x1 + x2) / 2, (y1 + y2) / 2, len, 14, {
+    isStatic: true, angle: angle,
+    render: { fillStyle: randomColor('platform') },
+    label: 'static',
+  });
+  World.add(world, b);
+  return b;
+}
+
+// 風車：十字の板を軸でピン留め。ボールが当たると回る
+function addPinwheel(x, y) {
+  const color = randomColor('pinwheel');
+  const bar1 = Bodies.rectangle(x, y, 120, 12, { render: { fillStyle: color } });
+  const bar2 = Bodies.rectangle(x, y, 12, 120, { render: { fillStyle: color } });
+  const wheel = Body.create({
+    parts: [bar1, bar2],
+    frictionAir: 0.02,
+    label: 'dynamic',
+  });
+  const pin = Constraint.create({
+    pointA: { x: x, y: y },
+    bodyB: wheel,
+    pointB: { x: 0, y: 0 },
+    length: 0,
+    stiffness: 1,
+    render: { visible: false },
+  });
+  World.add(world, [wheel, pin]);
+  return wheel;
+}
+
+function addDominoRow(x1, y1, x2, y2) {
+  const dx = x2 - x1, dy = y2 - y1;
+  const len = Math.hypot(dx, dy);
+  const step = 22;
+  const n = Math.max(1, Math.floor(len / step));
+  const angle = Math.atan2(dy, dx);
+  const added = [];
+  for (let i = 0; i <= n; i++) {
+    const t = n === 0 ? 0 : i / n;
+    const px = x1 + dx * t;
+    const py = y1 + dy * t;
+    // ドミノは縦に立てる（角度は無視、地面に対して垂直）
+    const b = Bodies.rectangle(px, py - 30, 10, 60, {
+      restitution: 0, friction: 0.4, density: 0.003,
+      render: { fillStyle: randomColor('domino') },
+      label: 'dynamic',
+    });
+    added.push(b);
+  }
+  World.add(world, added);
+  return added;
+}
+
+// ---------- ドラッグで配置するツール判定 ----------
+const DRAG_TOOLS = new Set(['ramp', 'platform', 'domino']);
+
+// ---------- マウス操作 ----------
+const mouse = Mouse.create(render.canvas);
+const mouseConstraint = MouseConstraint.create(engine, {
+  mouse: mouse,
+  constraint: { stiffness: 0.2, render: { visible: false } },
+});
+// 既定では掴まないようにする（掴むのは drag ツールだけ）
+mouseConstraint.collisionFilter.mask = 0;
+World.add(world, mouseConstraint);
+
+let dragStart = null;
+const ghost = document.getElementById('ghost');
+
+render.canvas.addEventListener('mousedown', (e) => {
+  if (e.button !== 0) return;
+  const x = e.clientX, y = e.clientY;
+
+  if (currentTool === 'drag') {
+    mouseConstraint.collisionFilter.mask = 0xFFFFFFFF;
+    return;
+  }
+  mouseConstraint.collisionFilter.mask = 0;
+
+  if (currentTool === 'delete') {
+    const bodies = Composite.allBodies(world);
+    const hit = bodies.find(b =>
+      !walls.includes(b) &&
+      Matter.Bounds.contains(b.bounds, { x, y }) &&
+      Matter.Vertices.contains(b.vertices, { x, y })
+    );
+    if (hit) {
+      // 関連する制約も削除
+      Composite.allConstraints(world).forEach(c => {
+        if (c.bodyB === hit || c.bodyA === hit) World.remove(world, c);
+      });
+      World.remove(world, hit);
+    }
+    return;
+  }
+
+  if (DRAG_TOOLS.has(currentTool)) {
+    dragStart = { x, y };
+    return;
+  }
+
+  // 即置き系
+  const bulk = e.shiftKey ? 5 : 1;
+  for (let i = 0; i < bulk; i++) {
+    const ox = (Math.random() - 0.5) * (bulk > 1 ? 40 : 0);
+    const oy = (Math.random() - 0.5) * (bulk > 1 ? 20 : 0);
+    if (currentTool === 'ball') addBall(x + ox, y + oy);
+    else if (currentTool === 'box') addBox(x + ox, y + oy);
+    else if (currentTool === 'domino') addDomino(x + ox, y + oy);
+    else if (currentTool === 'pinwheel') { addPinwheel(x, y); break; }
+  }
+});
+
+render.canvas.addEventListener('mousemove', (e) => {
+  if (dragStart) {
+    const dx = e.clientX - dragStart.x;
+    const dy = e.clientY - dragStart.y;
+    const len = Math.hypot(dx, dy).toFixed(0);
+    const deg = (Math.atan2(dy, dx) * 180 / Math.PI).toFixed(0);
+    ghost.style.left = (e.clientX + 12) + 'px';
+    ghost.style.top = (e.clientY + 12) + 'px';
+    ghost.textContent = `長さ ${len}px / 角度 ${deg}°`;
+  } else {
+    ghost.textContent = '';
+  }
+});
+
+render.canvas.addEventListener('mouseup', (e) => {
+  if (e.button !== 0) return;
+  mouseConstraint.collisionFilter.mask = 0;
+  ghost.textContent = '';
+  if (!dragStart) return;
+  const x1 = dragStart.x, y1 = dragStart.y;
+  const x2 = e.clientX, y2 = e.clientY;
+  if (Math.hypot(x2 - x1, y2 - y1) < 8) {
+    // 短すぎる：1個だけ配置
+    if (currentTool === 'domino') addDomino(x1, y1);
+    else if (currentTool === 'ramp') addRamp(x1 - 40, y1, x1 + 40, y1);
+    else if (currentTool === 'platform') addPlatform(x1 - 50, y1, x1 + 50, y1);
+  } else {
+    if (currentTool === 'ramp') addRamp(x1, y1, x2, y2);
+    else if (currentTool === 'platform') addPlatform(x1, y1, x2, y2);
+    else if (currentTool === 'domino') addDominoRow(x1, y1, x2, y2);
+  }
+  dragStart = null;
+});
+
+// ---------- ドラッグプレビュー線 ----------
+Events.on(render, 'afterRender', () => {
+  const ctx = render.context;
+  if (dragStart) {
+    const m = mouse.position;
+    ctx.save();
+    ctx.strokeStyle = '#8cf';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([8, 6]);
+    ctx.beginPath();
+    ctx.moveTo(dragStart.x, dragStart.y);
+    ctx.lineTo(m.x, m.y);
+    ctx.stroke();
+    ctx.restore();
+  }
+});
+
+// ---------- キー操作 ----------
+let paused = false;
+window.addEventListener('keydown', (e) => {
+  if (e.key === ' ') {
+    paused = !paused;
+    runner.enabled = !paused;
+    e.preventDefault();
+  } else if (e.key === 'r' || e.key === 'R') {
+    resetAll();
+  } else if (e.key === 'c' || e.key === 'C') {
+    clearDynamic();
+  } else if (e.key === 'g' || e.key === 'G') {
+    engine.gravity.y = engine.gravity.y === 0 ? 1 : 0;
+  } else if (e.key >= '1' && e.key <= '8') {
+    const tools = ['ball', 'box', 'ramp', 'platform', 'domino', 'pinwheel', 'drag', 'delete'];
+    setTool(tools[parseInt(e.key) - 1]);
+  }
+});
+
+function resetAll() {
+  Composite.clear(world, false, true);
+  walls = createWalls();
+  World.add(world, walls);
+  World.add(world, mouseConstraint);
+}
+
+function clearDynamic() {
+  const bodies = Composite.allBodies(world).filter(b => b.label === 'dynamic');
+  bodies.forEach(b => {
+    Composite.allConstraints(world).forEach(c => {
+      if (c.bodyB === b || c.bodyA === b) World.remove(world, c);
+    });
+    World.remove(world, b);
+  });
+}
+
+// ---------- リサイズ ----------
+window.addEventListener('resize', () => {
+  render.canvas.width = window.innerWidth;
+  render.canvas.height = window.innerHeight;
+  render.options.width = window.innerWidth;
+  render.options.height = window.innerHeight;
+  render.bounds.max.x = window.innerWidth;
+  render.bounds.max.y = window.innerHeight;
+  Mouse.setOffset(mouse, { x: 0, y: 0 });
+  World.remove(world, walls);
+  walls = createWalls();
+  World.add(world, walls);
+});
+
+// ---------- 右クリックメニュー無効 ----------
+document.addEventListener('contextmenu', e => e.preventDefault());
+
+// ---------- 統計表示 ----------
+const statsEl = document.getElementById('stats');
+let lastTime = performance.now(), frames = 0, fps = 0;
+setInterval(() => {
+  const bodies = Composite.allBodies(world).length - walls.length;
+  statsEl.textContent = `物体数: ${bodies} | FPS: ${fps} | 状態: ${paused ? '一時停止' : '実行中'}`;
+}, 200);
+Events.on(render, 'afterRender', () => {
+  frames++;
+  const now = performance.now();
+  if (now - lastTime >= 1000) {
+    fps = frames;
+    frames = 0;
+    lastTime = now;
+  }
+});
+
+// ---------- 初期デモ ----------
+(function demo() {
+  const w = window.innerWidth, h = window.innerHeight;
+  // 坂でボールが転がって、ドミノを倒す簡単なデモ
+  addRamp(w * 0.2, h * 0.3, w * 0.5, h * 0.5);
+  addPlatform(w * 0.5, h * 0.55, w * 0.8, h * 0.55);
+  for (let i = 0; i < 8; i++) {
+    const x = w * 0.55 + i * 25;
+    const b = Bodies.rectangle(x, h * 0.55 - 35, 10, 60, {
+      friction: 0.4, density: 0.003,
+      render: { fillStyle: randomColor('domino') },
+      label: 'dynamic',
+    });
+    World.add(world, b);
+  }
+  addBall(w * 0.2, h * 0.25);
+})();
+</script>
+</body>
+</html>

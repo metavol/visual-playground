@@ -1,0 +1,478 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>Conway's Game of Life</title>
+<style>
+  body { margin: 0; overflow: hidden; background: #0a0a12; font-family: sans-serif; color: #fff; user-select: none; }
+  canvas { display: block; cursor: crosshair; }
+  #ui {
+    position: fixed; top: 10px; left: 10px;
+    background: rgba(10,14,30,0.85); padding: 12px 14px; border-radius: 10px;
+    font-size: 12px; line-height: 1.7; backdrop-filter: blur(6px);
+    max-width: 280px; box-shadow: 0 4px 20px rgba(0,0,0,0.4);
+  }
+  #ui h3 { margin: 0 0 8px; font-size: 13px; color: #8cf; letter-spacing: 0.04em; }
+  #ui .key { color: #fc8; font-weight: bold; }
+  .row { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+  .btn {
+    padding: 5px 10px; border-radius: 5px; cursor: pointer; font-size: 11px;
+    background: rgba(255,255,255,0.07); border: 1px solid transparent; transition: 0.15s;
+  }
+  .btn:hover { background: rgba(255,255,255,0.15); }
+  .btn.active { background: rgba(120,180,255,0.25); border-color: #8cf; color: #bdf; }
+  .patterns { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+  input[type=range] { flex: 1; }
+  #status {
+    position: fixed; top: 10px; right: 10px;
+    background: rgba(10,14,30,0.85); padding: 10px 14px; border-radius: 10px;
+    font-size: 12px; backdrop-filter: blur(6px); line-height: 1.7;
+  }
+  #status .label { color: #aaa; }
+  #status .val { color: #fff; font-weight: bold; }
+  #graph { display: block; margin-top: 6px; border-radius: 4px; background: #000; }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="ui">
+  <h3>Conway's Game of Life</h3>
+  <div class="row">
+    <div class="btn" id="playBtn">▶ 開始</div>
+    <div class="btn" id="stepBtn">⏭ 1世代</div>
+    <div class="btn" id="clearBtn">🗑 クリア</div>
+    <div class="btn" id="randBtn">🎲 ランダム</div>
+  </div>
+  <div class="row"><span>速度</span><input type="range" id="speed" min="1" max="60" value="15"><span id="speedV">15 gen/s</span></div>
+  <div class="row"><span>セル</span><input type="range" id="size" min="2" max="20" value="8"><span id="sizeV">8px</span></div>
+  <div class="row">
+    <label><input type="checkbox" id="wrap" checked> 端をつなぐ</label>
+    <label><input type="checkbox" id="trail"> 軌跡</label>
+  </div>
+  <div style="margin-top:8px; color:#aaa;">パターンを置く：</div>
+  <div class="patterns" id="patterns"></div>
+  <div style="margin-top:8px; color:#aaa; font-size:11px;">
+    <div><span class="key">左ドラッグ</span>：描画　<span class="key">右ドラッグ</span>：消す</div>
+    <div><span class="key">ホイール</span>：ズーム　<span class="key">中ドラッグ/Space+ドラッグ</span>：パン</div>
+    <div><span class="key">P</span>：再生切替　<span class="key">N</span>：1世代進める　<span class="key">C</span>：クリア</div>
+  </div>
+</div>
+<div id="status">
+  <div><span class="label">世代</span>：<span class="val" id="gen">0</span></div>
+  <div><span class="label">人口</span>：<span class="val" id="pop">0</span></div>
+  <div><span class="label">FPS</span>：<span class="val" id="fps">0</span></div>
+  <canvas id="graph" width="240" height="60"></canvas>
+</div>
+
+<script>
+// ---------- 有名パターン ----------
+// ドット列（相対座標）。クリックすると配置モードに入る。
+const PATTERNS = {
+  'グライダー': [[1,0],[2,1],[0,2],[1,2],[2,2]],
+  'LWSS': [[1,0],[4,0],[0,1],[0,2],[4,2],[0,3],[1,3],[2,3],[3,3]],
+  'MWSS': [[2,0],[0,1],[4,1],[5,2],[0,3],[5,3],[1,4],[2,4],[3,4],[4,4],[5,4]],
+  'HWSS': [[2,0],[3,0],[0,1],[5,1],[6,2],[0,3],[6,3],[1,4],[2,4],[3,4],[4,4],[5,4],[6,4]],
+  'ブロック': [[0,0],[1,0],[0,1],[1,1]],
+  'ブリンカー': [[0,0],[1,0],[2,0]],
+  'トード': [[1,0],[2,0],[3,0],[0,1],[1,1],[2,1]],
+  'ビーコン': [[0,0],[1,0],[0,1],[1,1],[2,2],[3,2],[2,3],[3,3]],
+  'パルサー': expandPulsar(),
+  '銀河': expandGalaxy(),
+  'Rペントミノ': [[1,0],[2,0],[0,1],[1,1],[1,2]],
+  'ディーハード': [[6,0],[0,1],[1,1],[1,2],[5,2],[6,2],[7,2]],
+  'エイコーン': [[1,0],[3,1],[0,2],[1,2],[4,2],[5,2],[6,2]],
+  'グライダー銃': gosperGun(),
+  'パフ車': [[0,1],[0,2],[0,3],[1,0],[1,3],[2,3],[3,3],[4,3]],
+};
+
+function expandPulsar() {
+  const pts = [];
+  const base = [2,3,4,8,9,10];
+  // 水平線（上下の端）
+  for (const x of base) {
+    pts.push([x, 0]); pts.push([x, 5]); pts.push([x, 7]); pts.push([x, 12]);
+  }
+  // 垂直線
+  for (const y of base) {
+    pts.push([0, y]); pts.push([5, y]); pts.push([7, y]); pts.push([12, y]);
+  }
+  return pts;
+}
+
+function expandGalaxy() {
+  // Kok's galaxy (period-8)
+  const rows = [
+    '111111.11',
+    '111111.11',
+    '........1',
+    '11......1',
+    '11......1',
+    '11......1',
+    '1........',
+    '11.111111',
+    '11.111111',
+  ];
+  const pts = [];
+  for (let y = 0; y < rows.length; y++) {
+    for (let x = 0; x < rows[y].length; x++) {
+      if (rows[y][x] === '1') pts.push([x, y]);
+    }
+  }
+  return pts;
+}
+
+function gosperGun() {
+  const rows = [
+    '........................O...........',
+    '......................O.O...........',
+    '............OO......OO............OO',
+    '...........O...O....OO............OO',
+    'OO........O.....O...OO..............',
+    'OO........O...O.OO....O.O...........',
+    '..........O.....O.......O...........',
+    '...........O...O....................',
+    '............OO......................',
+  ];
+  const pts = [];
+  for (let y = 0; y < rows.length; y++) {
+    for (let x = 0; x < rows[y].length; x++) {
+      if (rows[y][x] === 'O') pts.push([x, y]);
+    }
+  }
+  return pts;
+}
+
+// ---------- 状態 ----------
+let cellSize = 8;
+let cols, rows;
+let grid, next;
+let age;           // 生きているセルの年齢（軌跡表示用）
+let running = false;
+let gensPerSec = 15;
+let wrap = true;
+let showTrail = false;
+let generation = 0;
+let population = 0;
+let popHistory = [];
+
+let viewX = 0, viewY = 0, zoom = 1;
+let placingPattern = null;  // { pts, name } : マウス位置に置く
+let ghostPattern = { x: 0, y: 0 };
+
+const canvas = document.getElementById('cv');
+const ctx = canvas.getContext('2d');
+let W, H;
+
+function resize() {
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+  const newCols = Math.ceil(W / cellSize) + 2;
+  const newRows = Math.ceil(H / cellSize) + 2;
+  if (!grid || newCols !== cols || newRows !== rows) {
+    const oldGrid = grid, oldCols = cols, oldRows = rows;
+    cols = newCols; rows = newRows;
+    grid = new Uint8Array(cols * rows);
+    next = new Uint8Array(cols * rows);
+    age = new Uint16Array(cols * rows);
+    // 既存セルを保存
+    if (oldGrid) {
+      for (let y = 0; y < Math.min(rows, oldRows); y++) {
+        for (let x = 0; x < Math.min(cols, oldCols); x++) {
+          grid[y * cols + x] = oldGrid[y * oldCols + x];
+        }
+      }
+    }
+  }
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------- 有名パターン UI ----------
+const patternsEl = document.getElementById('patterns');
+for (const name of Object.keys(PATTERNS)) {
+  const el = document.createElement('div');
+  el.className = 'btn';
+  el.textContent = name;
+  el.onclick = () => {
+    placingPattern = { pts: PATTERNS[name], name };
+    document.querySelectorAll('#patterns .btn').forEach(b => b.classList.remove('active'));
+    el.classList.add('active');
+  };
+  patternsEl.appendChild(el);
+}
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    placingPattern = null;
+    document.querySelectorAll('#patterns .btn').forEach(b => b.classList.remove('active'));
+  }
+});
+
+// ---------- ライフゲームのルール ----------
+function stepGen() {
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < cols; x++) {
+      let n = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          let nx = x + dx, ny = y + dy;
+          if (wrap) {
+            if (nx < 0) nx = cols - 1; else if (nx >= cols) nx = 0;
+            if (ny < 0) ny = rows - 1; else if (ny >= rows) ny = 0;
+          } else {
+            if (nx < 0 || nx >= cols || ny < 0 || ny >= rows) continue;
+          }
+          n += grid[ny * cols + nx];
+        }
+      }
+      const i = y * cols + x;
+      const alive = grid[i] === 1;
+      if (alive && (n === 2 || n === 3)) next[i] = 1;
+      else if (!alive && n === 3) next[i] = 1;
+      else next[i] = 0;
+    }
+  }
+  // swap
+  [grid, next] = [next, grid];
+  // 年齢更新
+  let pop = 0;
+  for (let i = 0; i < grid.length; i++) {
+    if (grid[i]) { age[i] = Math.min(age[i] + 1, 600); pop++; }
+    else age[i] = Math.max(age[i] - 12, 0);
+  }
+  population = pop;
+  generation++;
+  popHistory.push(pop);
+  if (popHistory.length > 240) popHistory.shift();
+}
+
+// ---------- 描画 ----------
+function draw() {
+  // 背景
+  if (showTrail) {
+    ctx.fillStyle = 'rgba(10,10,18,0.15)';
+    ctx.fillRect(0, 0, W, H);
+  } else {
+    ctx.fillStyle = '#0a0a12';
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  // グリッド線（セルが十分大きい時のみ）
+  if (cellSize >= 6) {
+    ctx.strokeStyle = 'rgba(255,255,255,0.04)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let x = 0; x <= cols; x++) {
+      ctx.moveTo(x * cellSize, 0);
+      ctx.lineTo(x * cellSize, rows * cellSize);
+    }
+    for (let y = 0; y <= rows; y++) {
+      ctx.moveTo(0, y * cellSize);
+      ctx.lineTo(cols * cellSize, y * cellSize);
+    }
+    ctx.stroke();
+  }
+
+  // セル
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < cols; x++) {
+      const i = y * cols + x;
+      if (grid[i]) {
+        const a = age[i];
+        // 若い：白→黄緑→青緑 のグラデ
+        let r, g, b;
+        if (a < 30) { r = 255; g = 255; b = 255; }
+        else if (a < 100) { const t = (a - 30) / 70; r = 255 - t * 100; g = 255; b = 100 + t * 50; }
+        else { const t = Math.min(1, (a - 100) / 400); r = 155 - t * 100; g = 255 - t * 100; b = 150 + t * 50; }
+        ctx.fillStyle = `rgb(${r|0},${g|0},${b|0})`;
+        ctx.fillRect(x * cellSize, y * cellSize, cellSize - (cellSize >= 4 ? 1 : 0), cellSize - (cellSize >= 4 ? 1 : 0));
+      } else if (showTrail && age[i] > 0) {
+        const a = age[i] / 600;
+        ctx.fillStyle = `rgba(100,60,120,${a * 0.4})`;
+        ctx.fillRect(x * cellSize, y * cellSize, cellSize - 1, cellSize - 1);
+      }
+    }
+  }
+
+  // パターン配置プレビュー
+  if (placingPattern) {
+    ctx.fillStyle = 'rgba(140,220,255,0.5)';
+    for (const [dx, dy] of placingPattern.pts) {
+      const gx = ghostPattern.x + dx;
+      const gy = ghostPattern.y + dy;
+      if (gx < 0 || gx >= cols || gy < 0 || gy >= rows) continue;
+      ctx.fillRect(gx * cellSize, gy * cellSize, cellSize - 1, cellSize - 1);
+    }
+  }
+}
+
+// ---------- 人口グラフ ----------
+const graphCv = document.getElementById('graph');
+const graphCtx = graphCv.getContext('2d');
+function drawGraph() {
+  graphCtx.fillStyle = '#000';
+  graphCtx.fillRect(0, 0, graphCv.width, graphCv.height);
+  if (popHistory.length < 2) return;
+  const maxP = Math.max(...popHistory, 10);
+  graphCtx.strokeStyle = '#8cf';
+  graphCtx.lineWidth = 1.5;
+  graphCtx.beginPath();
+  for (let i = 0; i < popHistory.length; i++) {
+    const x = (i / 240) * graphCv.width;
+    const y = graphCv.height - (popHistory[i] / maxP) * graphCv.height;
+    if (i === 0) graphCtx.moveTo(x, y);
+    else graphCtx.lineTo(x, y);
+  }
+  graphCtx.stroke();
+}
+
+// ---------- 操作 ----------
+let mouseDown = 0;        // 1:左 2:右
+let drawValue = 1;
+let lastPaintCell = null;
+
+function cellFromEvent(e) {
+  const x = Math.floor(e.clientX / cellSize);
+  const y = Math.floor(e.clientY / cellSize);
+  return [x, y];
+}
+
+canvas.addEventListener('mousedown', (e) => {
+  e.preventDefault();
+  const [x, y] = cellFromEvent(e);
+
+  if (placingPattern && e.button === 0) {
+    // パターン配置
+    for (const [dx, dy] of placingPattern.pts) {
+      const gx = x + dx, gy = y + dy;
+      if (gx >= 0 && gx < cols && gy >= 0 && gy < rows) {
+        grid[gy * cols + gx] = 1;
+        age[gy * cols + gx] = 0;
+      }
+    }
+    population = countPop();
+    return;
+  }
+
+  mouseDown = e.button === 2 ? 2 : 1;
+  drawValue = mouseDown === 2 ? 0 : 1;
+  paintAt(x, y);
+});
+
+canvas.addEventListener('mousemove', (e) => {
+  const [x, y] = cellFromEvent(e);
+  ghostPattern.x = x; ghostPattern.y = y;
+  if (mouseDown) paintAt(x, y);
+});
+
+window.addEventListener('mouseup', () => { mouseDown = 0; lastPaintCell = null; });
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+function paintAt(x, y) {
+  if (x < 0 || x >= cols || y < 0 || y >= rows) return;
+  if (lastPaintCell && lastPaintCell[0] === x && lastPaintCell[1] === y) return;
+  // 直前のセルから線を引く（高速ドラッグで隙間が空かないように）
+  if (lastPaintCell) {
+    const [px, py] = lastPaintCell;
+    const steps = Math.max(Math.abs(x - px), Math.abs(y - py));
+    for (let i = 1; i <= steps; i++) {
+      const ix = Math.round(px + (x - px) * i / steps);
+      const iy = Math.round(py + (y - py) * i / steps);
+      if (ix >= 0 && ix < cols && iy >= 0 && iy < rows) {
+        grid[iy * cols + ix] = drawValue;
+        if (drawValue) age[iy * cols + ix] = 0;
+      }
+    }
+  } else {
+    grid[y * cols + x] = drawValue;
+    if (drawValue) age[y * cols + x] = 0;
+  }
+  lastPaintCell = [x, y];
+  population = countPop();
+}
+
+function countPop() {
+  let p = 0;
+  for (let i = 0; i < grid.length; i++) if (grid[i]) p++;
+  return p;
+}
+
+// ---------- ホタン ----------
+const playBtn = document.getElementById('playBtn');
+playBtn.onclick = () => {
+  running = !running;
+  playBtn.textContent = running ? '⏸ 停止' : '▶ 開始';
+};
+document.getElementById('stepBtn').onclick = () => { if (!running) stepGen(); };
+document.getElementById('clearBtn').onclick = () => {
+  grid.fill(0); age.fill(0); generation = 0; population = 0; popHistory = [];
+};
+document.getElementById('randBtn').onclick = () => {
+  for (let i = 0; i < grid.length; i++) grid[i] = Math.random() < 0.18 ? 1 : 0;
+  age.fill(0); population = countPop();
+};
+document.getElementById('speed').oninput = (e) => {
+  gensPerSec = parseInt(e.target.value);
+  document.getElementById('speedV').textContent = gensPerSec + ' gen/s';
+};
+document.getElementById('size').oninput = (e) => {
+  cellSize = parseInt(e.target.value);
+  document.getElementById('sizeV').textContent = cellSize + 'px';
+  resize();
+};
+document.getElementById('wrap').onchange = (e) => wrap = e.target.checked;
+document.getElementById('trail').onchange = (e) => showTrail = e.target.checked;
+
+window.addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'INPUT') return;
+  if (e.key === 'p' || e.key === 'P') {
+    running = !running;
+    playBtn.textContent = running ? '⏸ 停止' : '▶ 開始';
+  } else if (e.key === 'n' || e.key === 'N') {
+    if (!running) stepGen();
+  } else if (e.key === 'c' || e.key === 'C') {
+    grid.fill(0); age.fill(0); generation = 0; population = 0; popHistory = [];
+  }
+});
+
+// ---------- メインループ ----------
+let lastGenTime = 0;
+let fpsLast = performance.now(), fpsFrames = 0;
+function loop(now) {
+  if (running) {
+    const interval = 1000 / gensPerSec;
+    if (now - lastGenTime >= interval) {
+      stepGen();
+      lastGenTime = now;
+    }
+  }
+  draw();
+
+  fpsFrames++;
+  if (now - fpsLast >= 500) {
+    document.getElementById('fps').textContent = Math.round(fpsFrames * 1000 / (now - fpsLast));
+    fpsFrames = 0; fpsLast = now;
+  }
+  document.getElementById('gen').textContent = generation;
+  document.getElementById('pop').textContent = population;
+  drawGraph();
+
+  requestAnimationFrame(loop);
+}
+
+// ---------- 初期配置（エイコーンを中央に置いておく） ----------
+(function initPattern() {
+  const pts = PATTERNS['エイコーン'];
+  const cx = Math.floor(cols / 2) - 3;
+  const cy = Math.floor(rows / 2) - 1;
+  for (const [dx, dy] of pts) {
+    const x = cx + dx, y = cy + dy;
+    if (x >= 0 && x < cols && y >= 0 && y < rows) grid[y * cols + x] = 1;
+  }
+  population = countPop();
+})();
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

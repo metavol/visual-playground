@@ -1,0 +1,426 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>Reaction-Diffusion — 育つ模様</title>
+<style>
+  body { margin: 0; overflow: hidden; background: #000; font-family: sans-serif; color: #fff; user-select: none; }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: crosshair; }
+  #ui {
+    position: fixed; top: 10px; left: 10px;
+    background: rgba(0,0,0,0.55); padding: 12px 14px; border-radius: 10px;
+    font-size: 12px; line-height: 1.7; backdrop-filter: blur(6px);
+    max-width: 320px;
+  }
+  #ui h3 { margin: 0 0 8px; font-size: 13px; color: #8cf; }
+  #ui .key { color: #fc8; font-weight: bold; }
+  .presets { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .preset {
+    padding: 4px 9px; border-radius: 5px; background: rgba(255,255,255,0.06);
+    cursor: pointer; font-size: 11px; border: 1px solid transparent;
+    transition: 0.15s;
+  }
+  .preset:hover { background: rgba(255,255,255,0.14); }
+  .preset.active { background: rgba(120,180,255,0.25); border-color: #8cf; color: #bdf; }
+  .row { display: flex; align-items: center; gap: 8px; margin-top: 6px; font-size: 11px; color: #ccc; }
+  .row input[type=range] { flex: 1; }
+  #status {
+    position: fixed; top: 10px; right: 10px;
+    background: rgba(0,0,0,0.55); padding: 8px 12px; border-radius: 8px;
+    font-size: 11px; color: #aaa;
+  }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="ui">
+  <h3>Reaction-Diffusion（Gray-Scott）</h3>
+  <div><span class="key">ドラッグ</span>：種を蒔く　<span class="key">右ドラッグ</span>：消す</div>
+  <div><span class="key">Space</span>：一時停止　<span class="key">R</span>：リセット</div>
+  <div><span class="key">C</span>：色を変える　<span class="key">S</span>：計算を高速化（1フレーム複数ステップ）</div>
+  <div class="presets" id="presets"></div>
+  <div class="row"><span>feed</span><input type="range" id="feed" min="0.01" max="0.1" step="0.0005"><span id="feedV"></span></div>
+  <div class="row"><span>kill</span><input type="range" id="kill" min="0.04" max="0.08" step="0.0005"><span id="killV"></span></div>
+  <div class="row"><span>速度</span><input type="range" id="steps" min="1" max="20" step="1" value="8"><span id="stepsV">8</span></div>
+</div>
+<div id="status">--</div>
+
+<script>
+const canvas = document.getElementById('cv');
+const gl = canvas.getContext('webgl2', { antialias: false, premultipliedAlpha: false });
+if (!gl) alert('WebGL2 が必要です');
+
+// ---------- プリセット ----------
+const PRESETS = [
+  { name: 'ゼブラ',     feed: 0.025, kill: 0.06  },
+  { name: '豹柄',       feed: 0.039, kill: 0.058 },
+  { name: 'サンゴ',     feed: 0.055, kill: 0.062 },
+  { name: '迷路',       feed: 0.029, kill: 0.057 },
+  { name: '泡',         feed: 0.098, kill: 0.057 },
+  { name: '分裂',       feed: 0.0367, kill: 0.0649 },
+  { name: '波',         feed: 0.014, kill: 0.045 },
+  { name: 'U字サンゴ',  feed: 0.062, kill: 0.061 },
+];
+let feed = PRESETS[0].feed;
+let kill = PRESETS[0].kill;
+let stepsPerFrame = 8;
+let paused = false;
+let colorMode = 0;
+const COLOR_MODES = 5;
+
+const presetsEl = document.getElementById('presets');
+PRESETS.forEach((p, i) => {
+  const el = document.createElement('div');
+  el.className = 'preset' + (i === 0 ? ' active' : '');
+  el.textContent = p.name;
+  el.onclick = () => {
+    feed = p.feed; kill = p.kill;
+    document.querySelectorAll('.preset').forEach(x => x.classList.remove('active'));
+    el.classList.add('active');
+    document.getElementById('feed').value = feed;
+    document.getElementById('kill').value = kill;
+    document.getElementById('feedV').textContent = feed.toFixed(4);
+    document.getElementById('killV').textContent = kill.toFixed(4);
+    seedRandom();
+  };
+  presetsEl.appendChild(el);
+});
+const feedSlider = document.getElementById('feed');
+const killSlider = document.getElementById('kill');
+const stepsSlider = document.getElementById('steps');
+feedSlider.value = feed; killSlider.value = kill;
+document.getElementById('feedV').textContent = feed.toFixed(4);
+document.getElementById('killV').textContent = kill.toFixed(4);
+document.getElementById('stepsV').textContent = stepsPerFrame;
+feedSlider.oninput = () => { feed = parseFloat(feedSlider.value); document.getElementById('feedV').textContent = feed.toFixed(4); };
+killSlider.oninput = () => { kill = parseFloat(killSlider.value); document.getElementById('killV').textContent = kill.toFixed(4); };
+stepsSlider.oninput = () => { stepsPerFrame = parseInt(stepsSlider.value); document.getElementById('stepsV').textContent = stepsPerFrame; };
+
+// ---------- シェーダ ----------
+const vertSrc = `#version 300 es
+in vec2 a_pos;
+out vec2 v_uv;
+void main() {
+  v_uv = a_pos * 0.5 + 0.5;
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}`;
+
+// 反応拡散（Gray-Scott）
+const simSrc = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+out vec4 outColor;
+uniform sampler2D u_state;
+uniform vec2 u_texel;
+uniform float u_feed;
+uniform float u_kill;
+uniform float u_dA;
+uniform float u_dB;
+uniform float u_dt;
+uniform vec2 u_mouse;     // 0..1 normalized
+uniform float u_mouseActive; // 0:off 1:add B 2:remove
+uniform float u_mouseRadius;
+
+void main() {
+  vec2 uv = v_uv;
+  vec2 t = u_texel;
+  // 5x5 ラプラシアン（中央重み＋斜め0.05、上下左右0.2）
+  vec2 c  = texture(u_state, uv).rg;
+  vec2 l  = texture(u_state, uv + vec2(-t.x, 0.0)).rg;
+  vec2 r  = texture(u_state, uv + vec2( t.x, 0.0)).rg;
+  vec2 u  = texture(u_state, uv + vec2(0.0,  t.y)).rg;
+  vec2 d  = texture(u_state, uv + vec2(0.0, -t.y)).rg;
+  vec2 ul = texture(u_state, uv + vec2(-t.x,  t.y)).rg;
+  vec2 ur = texture(u_state, uv + vec2( t.x,  t.y)).rg;
+  vec2 dl = texture(u_state, uv + vec2(-t.x, -t.y)).rg;
+  vec2 dr = texture(u_state, uv + vec2( t.x, -t.y)).rg;
+  vec2 lap = (l + r + u + d) * 0.2 + (ul + ur + dl + dr) * 0.05 - c;
+
+  float A = c.r, B = c.g;
+  float reaction = A * B * B;
+  float dA = u_dA * lap.r - reaction + u_feed * (1.0 - A);
+  float dB = u_dB * lap.g + reaction - (u_kill + u_feed) * B;
+
+  A += dA * u_dt;
+  B += dB * u_dt;
+
+  // マウス干渉
+  if (u_mouseActive > 0.5) {
+    float dist = distance(uv, u_mouse);
+    if (dist < u_mouseRadius) {
+      float k = smoothstep(u_mouseRadius, 0.0, dist);
+      if (u_mouseActive > 1.5) {
+        // 消す：B を減らす、A を戻す
+        B = mix(B, 0.0, k);
+        A = mix(A, 1.0, k);
+      } else {
+        // 蒔く：B を増やす
+        B = mix(B, 1.0, k * 0.9);
+      }
+    }
+  }
+
+  A = clamp(A, 0.0, 1.0);
+  B = clamp(B, 0.0, 1.0);
+  outColor = vec4(A, B, 0.0, 1.0);
+}`;
+
+// 表示（カラーマップ）
+const renderSrc = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+out vec4 outColor;
+uniform sampler2D u_state;
+uniform int u_colorMode;
+uniform float u_time;
+
+vec3 palette1(float t) {
+  // 虹
+  return 0.5 + 0.5 * cos(6.2831 * (vec3(0.0, 0.33, 0.67) + t));
+}
+vec3 palette2(float t) {
+  // 紫→オレンジ→黄
+  return 0.5 + 0.5 * cos(6.2831 * (t + vec3(0.0, 0.15, 0.2)) + vec3(3.0, 2.0, 1.0));
+}
+vec3 palette3(float t) {
+  // 海
+  return 0.5 + 0.5 * cos(6.2831 * (t + vec3(0.6, 0.5, 0.4)) + vec3(2.0, 1.0, 0.0));
+}
+vec3 palette4(float t) {
+  // モノクロ高コントラスト
+  return vec3(smoothstep(0.0, 1.0, t));
+}
+vec3 palette5(float t, float tm) {
+  // 動く虹
+  return 0.5 + 0.5 * cos(6.2831 * (vec3(0.0, 0.33, 0.67) + t * 2.0 + tm * 0.05));
+}
+
+void main() {
+  vec2 c = texture(u_state, v_uv).rg;
+  float v = c.g;  // B の濃度が模様
+  // エッジを強調
+  float A = c.r;
+  float contrast = smoothstep(0.1, 0.5, v);
+  vec3 col;
+  if (u_colorMode == 0) col = palette1(v);
+  else if (u_colorMode == 1) col = palette2(v);
+  else if (u_colorMode == 2) col = palette3(v);
+  else if (u_colorMode == 3) col = palette4(v);
+  else col = palette5(v, u_time);
+  // 背景をすこし暗めに
+  col *= mix(0.25, 1.0, contrast);
+  outColor = vec4(col, 1.0);
+}`;
+
+// ---------- シェーダコンパイル ----------
+function compile(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    console.error(gl.getShaderInfoLog(s), src);
+  }
+  return s;
+}
+function link(vs, fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, vs);
+  gl.attachShader(p, fs);
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+    console.error(gl.getProgramInfoLog(p));
+  }
+  return p;
+}
+const vs = compile(gl.VERTEX_SHADER, vertSrc);
+const simProg = link(vs, compile(gl.FRAGMENT_SHADER, simSrc));
+const renderProg = link(vs, compile(gl.FRAGMENT_SHADER, renderSrc));
+
+// ---------- 全画面クアッド ----------
+const quad = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, -1,1, 1,-1, 1,1]), gl.STATIC_DRAW);
+function bindQuad(prog) {
+  const loc = gl.getAttribLocation(prog, 'a_pos');
+  gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+}
+
+// ---------- 状態テクスチャ（ping-pong） ----------
+let texW, texH;
+let texA, texB, fboA, fboB;
+
+function createStateTexture(w, h) {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, w, h, 0, gl.RGBA, gl.FLOAT, null);
+  return tex;
+}
+function createFBO(tex) {
+  const fbo = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  return fbo;
+}
+
+// float テクスチャ対応確認
+const extCBF = gl.getExtension('EXT_color_buffer_float');
+if (!extCBF) alert('EXT_color_buffer_float 拡張が必要です');
+
+function allocSim(w, h) {
+  texW = w; texH = h;
+  texA = createStateTexture(w, h);
+  texB = createStateTexture(w, h);
+  fboA = createFBO(texA);
+  fboB = createFBO(texB);
+}
+
+function seedRandom() {
+  const w = texW, h = texH;
+  const data = new Float32Array(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    data[i * 4 + 0] = 1.0;
+    data[i * 4 + 1] = 0.0;
+    data[i * 4 + 2] = 0.0;
+    data[i * 4 + 3] = 1.0;
+  }
+  // 中央にランダムで B をばら撒く
+  const blotches = 14;
+  for (let b = 0; b < blotches; b++) {
+    const cx = Math.floor(Math.random() * w);
+    const cy = Math.floor(Math.random() * h);
+    const r = 10 + Math.floor(Math.random() * 18);
+    for (let dy = -r; dy <= r; dy++) {
+      for (let dx = -r; dx <= r; dx++) {
+        const x = cx + dx, y = cy + dy;
+        if (x < 0 || x >= w || y < 0 || y >= h) continue;
+        if (dx * dx + dy * dy > r * r) continue;
+        const i = (y * w + x) * 4;
+        data[i + 0] = 0.5;
+        data[i + 1] = 0.25 + Math.random() * 0.5;
+      }
+    }
+  }
+  for (const tex of [texA, texB]) {
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, w, h, 0, gl.RGBA, gl.FLOAT, data);
+  }
+}
+
+function resize() {
+  const dpr = 1;  // シミュはピクセルで重いので DPR は固定
+  const w = Math.floor(window.innerWidth * dpr);
+  const h = Math.floor(window.innerHeight * dpr);
+  canvas.width = w; canvas.height = h;
+  // シミュ解像度は少し下げて高速化
+  const scale = 0.6;
+  allocSim(Math.floor(w * scale), Math.floor(h * scale));
+  seedRandom();
+}
+resize();
+window.addEventListener('resize', () => {
+  resize();
+});
+
+// ---------- マウス ----------
+let mouseState = { active: 0, x: 0.5, y: 0.5, radius: 0.02 };
+canvas.addEventListener('mousedown', (e) => {
+  e.preventDefault();
+  mouseState.active = e.button === 2 ? 2 : 1;
+  updateMouse(e);
+});
+canvas.addEventListener('mousemove', (e) => {
+  if (mouseState.active) updateMouse(e);
+});
+window.addEventListener('mouseup', () => { mouseState.active = 0; });
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+canvas.addEventListener('wheel', (e) => {
+  mouseState.radius = Math.max(0.005, Math.min(0.15, mouseState.radius * (e.deltaY < 0 ? 1.15 : 0.87)));
+  e.preventDefault();
+}, { passive: false });
+function updateMouse(e) {
+  mouseState.x = e.clientX / canvas.clientWidth;
+  mouseState.y = 1.0 - e.clientY / canvas.clientHeight;
+}
+
+// ---------- キー ----------
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space') { paused = !paused; e.preventDefault(); }
+  else if (e.key === 'r' || e.key === 'R') seedRandom();
+  else if (e.key === 'c' || e.key === 'C') colorMode = (colorMode + 1) % COLOR_MODES;
+  else if (e.key === 's' || e.key === 'S') {
+    stepsPerFrame = stepsPerFrame >= 16 ? 4 : stepsPerFrame + 4;
+    stepsSlider.value = stepsPerFrame;
+    document.getElementById('stepsV').textContent = stepsPerFrame;
+  }
+});
+
+// ---------- 描画ループ ----------
+let frame = 0, lastStat = performance.now(), fpsFrames = 0, fps = 0;
+const statusEl = document.getElementById('status');
+
+function step() {
+  gl.useProgram(simProg);
+  gl.uniform2f(gl.getUniformLocation(simProg, 'u_texel'), 1 / texW, 1 / texH);
+  gl.uniform1f(gl.getUniformLocation(simProg, 'u_feed'), feed);
+  gl.uniform1f(gl.getUniformLocation(simProg, 'u_kill'), kill);
+  gl.uniform1f(gl.getUniformLocation(simProg, 'u_dA'), 1.0);
+  gl.uniform1f(gl.getUniformLocation(simProg, 'u_dB'), 0.5);
+  gl.uniform1f(gl.getUniformLocation(simProg, 'u_dt'), 1.0);
+  gl.uniform2f(gl.getUniformLocation(simProg, 'u_mouse'), mouseState.x, mouseState.y);
+  gl.uniform1f(gl.getUniformLocation(simProg, 'u_mouseActive'), mouseState.active);
+  gl.uniform1f(gl.getUniformLocation(simProg, 'u_mouseRadius'), mouseState.radius);
+  bindQuad(simProg);
+
+  // texA → fboB
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, texA);
+  gl.uniform1i(gl.getUniformLocation(simProg, 'u_state'), 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fboB);
+  gl.viewport(0, 0, texW, texH);
+  gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+  // swap
+  [texA, texB] = [texB, texA];
+  [fboA, fboB] = [fboB, fboA];
+}
+
+function render() {
+  gl.useProgram(renderProg);
+  bindQuad(renderProg);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, texA);
+  gl.uniform1i(gl.getUniformLocation(renderProg, 'u_state'), 0);
+  gl.uniform1i(gl.getUniformLocation(renderProg, 'u_colorMode'), colorMode);
+  gl.uniform1f(gl.getUniformLocation(renderProg, 'u_time'), performance.now() * 0.001);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.drawArrays(gl.TRIANGLES, 0, 6);
+}
+
+function loop() {
+  if (!paused) {
+    for (let i = 0; i < stepsPerFrame; i++) step();
+  }
+  render();
+
+  fpsFrames++;
+  const now = performance.now();
+  if (now - lastStat >= 500) {
+    fps = Math.round(fpsFrames * 1000 / (now - lastStat));
+    fpsFrames = 0;
+    lastStat = now;
+    statusEl.textContent = `${texW}×${texH} | ${stepsPerFrame}step/frame | FPS ${fps} | ${paused ? '一時停止' : '動作中'}`;
+  }
+
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>

@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>Boids - 群れシミュレーション</title>
+<style>
+  body { margin: 0; overflow: hidden; background: #050510; font-family: sans-serif; color: #fff; }
+  canvas { display: block; }
+  #ui {
+    position: fixed; top: 10px; left: 10px;
+    background: rgba(0,0,0,0.5); padding: 12px 16px; border-radius: 8px;
+    font-size: 13px; line-height: 1.7; user-select: none;
+    backdrop-filter: blur(4px);
+  }
+  #ui h3 { margin: 0 0 6px; font-size: 14px; color: #8cf; }
+  #ui .key { color: #fc8; font-weight: bold; }
+  #stats { color: #aaa; margin-top: 6px; font-size: 11px; }
+</style>
+</head>
+<body>
+<div id="ui">
+  <h3>Boids 群れシミュレーション</h3>
+  <div><span class="key">左クリック</span>：餌（引き寄せる）</div>
+  <div><span class="key">右クリック</span>：捕食者（逃げる）</div>
+  <div><span class="key">Space</span>：軌跡 ON/OFF</div>
+  <div><span class="key">R</span>：リセット</div>
+  <div><span class="key">+ / -</span>：匹数を増減</div>
+  <div><span class="key">F</span>：花火をドーン！</div>
+  <div><span class="key">M</span>：カラーモード切替（虹/速度/位置/群れ）</div>
+  <div id="stats">個体数: 0</div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/p5@1.9.4/lib/p5.min.js"></script>
+<script>
+let boids = [];
+let sparks = [];          // 花火パーティクル
+let mouseAttractor = null;
+let mouseRepeller = null;
+let showTrails = true;
+let numBoids = 250;
+let colorMode_ = 0;       // 0:虹(時間) 1:速度 2:位置 3:群れ伝染
+const COLOR_MODES = ['虹(時間)', '速度', '位置', '群れ伝染'];
+let globalHue = 0;        // 全体色相の回転
+
+const VIEW_RADIUS = 50;
+const SEPARATION_RADIUS = 20;
+const MAX_SPEED = 3.5;
+const MAX_FORCE = 0.08;
+
+// 色相から RGB を作る小さなヘルパー（加算描画用）
+function hsvToRgb(h, s, v) {
+  h = ((h % 360) + 360) % 360;
+  const c = v * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = v - c;
+  let r, g, b;
+  if (h < 60)       [r, g, b] = [c, x, 0];
+  else if (h < 120) [r, g, b] = [x, c, 0];
+  else if (h < 180) [r, g, b] = [0, c, x];
+  else if (h < 240) [r, g, b] = [0, x, c];
+  else if (h < 300) [r, g, b] = [x, 0, c];
+  else              [r, g, b] = [c, 0, x];
+  return [(r + m) * 255, (g + m) * 255, (b + m) * 255];
+}
+
+class Spark {
+  constructor(x, y, hue) {
+    this.pos = createVector(x, y);
+    this.vel = p5.Vector.random2D().mult(random(1, 7));
+    this.life = 1.0;
+    this.decay = random(0.008, 0.02);
+    this.hue = hue;
+    this.size = random(2, 5);
+  }
+  update() {
+    this.pos.add(this.vel);
+    this.vel.mult(0.96);
+    this.vel.y += 0.03; // わずかな重力
+    this.life -= this.decay;
+  }
+  draw() {
+    const [r, g, b] = hsvToRgb(this.hue, 1, 1);
+    noStroke();
+    // 加算風のグロー：大→小の多層円
+    for (let i = 3; i >= 1; i--) {
+      fill(r, g, b, 40 * this.life / i);
+      circle(this.pos.x, this.pos.y, this.size * i * 2);
+    }
+    fill(255, 255, 255, 255 * this.life);
+    circle(this.pos.x, this.pos.y, this.size);
+  }
+  isDead() { return this.life <= 0; }
+}
+
+function spawnFirework(x, y, count = 80) {
+  const baseHue = random(360);
+  for (let i = 0; i < count; i++) {
+    sparks.push(new Spark(x, y, (baseHue + random(-30, 30) + 360) % 360));
+  }
+}
+
+class Boid {
+  constructor(x, y) {
+    this.pos = createVector(x, y);
+    this.vel = p5.Vector.random2D().mult(random(2, MAX_SPEED));
+    this.acc = createVector();
+    this.hue = random(360);
+    this.trail = [];       // 虹色の尾
+    this.phase = random(TWO_PI); // 個体ごとの色位相
+  }
+
+  currentHue() {
+    const speed = this.vel.mag();
+    switch (colorMode_) {
+      case 0: // 時間で全体回転 + 個体ごとの位相
+        return (globalHue + this.phase * 57.3) % 360;
+      case 1: // 速度が上がるほど寒色→暖色
+        return map(speed, 0, MAX_SPEED, 200, 360 + 60) % 360;
+      case 2: // 位置ベース（対角線グラデ）
+        return (this.pos.x / width * 180 + this.pos.y / height * 180 + globalHue) % 360;
+      case 3: // 群れ伝染
+        return this.hue;
+    }
+    return this.hue;
+  }
+
+  flock(boids) {
+    let alignment = createVector();
+    let cohesion = createVector();
+    let separation = createVector();
+    let alignCount = 0, cohesionCount = 0, sepCount = 0;
+
+    for (const other of boids) {
+      if (other === this) continue;
+      const d = p5.Vector.dist(this.pos, other.pos);
+      if (d < VIEW_RADIUS) {
+        alignment.add(other.vel);
+        cohesion.add(other.pos);
+        alignCount++;
+        cohesionCount++;
+        // 色も少しずつ伝染させる（群れとしての一体感）
+        this.hue = lerp(this.hue, other.hue, 0.002);
+      }
+      if (d < SEPARATION_RADIUS && d > 0) {
+        const diff = p5.Vector.sub(this.pos, other.pos).div(d * d);
+        separation.add(diff);
+        sepCount++;
+      }
+    }
+
+    if (alignCount > 0) {
+      alignment.div(alignCount).setMag(MAX_SPEED).sub(this.vel).limit(MAX_FORCE);
+    }
+    if (cohesionCount > 0) {
+      cohesion.div(cohesionCount).sub(this.pos).setMag(MAX_SPEED).sub(this.vel).limit(MAX_FORCE);
+    }
+    if (sepCount > 0) {
+      separation.div(sepCount).setMag(MAX_SPEED).sub(this.vel).limit(MAX_FORCE * 1.5);
+    }
+
+    this.acc.add(alignment.mult(1.0));
+    this.acc.add(cohesion.mult(1.0));
+    this.acc.add(separation.mult(1.3));
+  }
+
+  react(attractor, repeller) {
+    if (attractor) {
+      const dir = p5.Vector.sub(attractor, this.pos);
+      const d = dir.mag();
+      if (d < 200) {
+        dir.setMag(MAX_SPEED).sub(this.vel).limit(MAX_FORCE * 2);
+        this.acc.add(dir);
+      }
+    }
+    if (repeller) {
+      const dir = p5.Vector.sub(this.pos, repeller);
+      const d = dir.mag();
+      if (d < 150 && d > 0) {
+        dir.setMag(MAX_SPEED * (150 / (d + 10))).sub(this.vel).limit(MAX_FORCE * 4);
+        this.acc.add(dir);
+      }
+    }
+  }
+
+  update() {
+    this.vel.add(this.acc).limit(MAX_SPEED);
+    this.pos.add(this.vel);
+    this.acc.mult(0);
+    // 尾の履歴を更新
+    const wrapped =
+      this.pos.x < 0 || this.pos.x > width ||
+      this.pos.y < 0 || this.pos.y > height;
+    // 画面端でラップ
+    if (this.pos.x < 0) this.pos.x = width;
+    if (this.pos.x > width) this.pos.x = 0;
+    if (this.pos.y < 0) this.pos.y = height;
+    if (this.pos.y > height) this.pos.y = 0;
+    // ラップ直後は尾を切る（画面横断の線を防ぐ）
+    if (wrapped) this.trail.length = 0;
+    this.trail.push({ x: this.pos.x, y: this.pos.y, hue: this.currentHue() });
+    if (this.trail.length > 18) this.trail.shift();
+  }
+
+  drawTrail() {
+    // 虹色の尾を線分で描く（加算ブレンド下で光る）
+    noFill();
+    for (let i = 1; i < this.trail.length; i++) {
+      const a = this.trail[i - 1];
+      const b = this.trail[i];
+      const t = i / this.trail.length;
+      const [r, g, bb] = hsvToRgb(a.hue, 1, 1);
+      stroke(r, g, bb, 180 * t);
+      strokeWeight(1 + t * 2.5);
+      line(a.x, a.y, b.x, b.y);
+    }
+  }
+
+  draw() {
+    const angle = this.vel.heading();
+    const h = this.currentHue();
+    const [r, g, b] = hsvToRgb(h, 1, 1);
+    push();
+    translate(this.pos.x, this.pos.y);
+    rotate(angle);
+    noStroke();
+    // 外側のグロー：半透明の大きな円を重ねる
+    for (let i = 3; i >= 1; i--) {
+      fill(r, g, b, 50 / i);
+      ellipse(0, 0, 8 * i, 6 * i);
+    }
+    // 本体（三角形の魚/鳥） 白に近い芯で光感を出す
+    fill(255, 255, 255, 220);
+    triangle(9, 0, -6, 4, -6, -4);
+    // 色の縁取り
+    fill(r, g, b, 255);
+    triangle(7, 0, -5, 3, -5, -3);
+    pop();
+  }
+}
+
+function setup() {
+  createCanvas(windowWidth, windowHeight);
+  resetBoids();
+}
+
+function resetBoids() {
+  boids = [];
+  for (let i = 0; i < numBoids; i++) {
+    boids.push(new Boid(random(width), random(height)));
+  }
+  background(5, 5, 16);
+}
+
+function draw() {
+  globalHue = (globalHue + 0.3) % 360;
+
+  // 軌跡：透明な暗色で薄く上書き（少し紫寄りで深みを出す）
+  if (showTrails) {
+    noStroke();
+    fill(6, 4, 18, 22);
+    rect(0, 0, width, height);
+  } else {
+    background(6, 4, 18);
+  }
+
+  mouseAttractor = null;
+  mouseRepeller = null;
+  if (mouseIsPressed) {
+    if (mouseButton === LEFT) mouseAttractor = createVector(mouseX, mouseY);
+    if (mouseButton === RIGHT) mouseRepeller = createVector(mouseX, mouseY);
+  }
+
+  // 加算合成で光らせる：軌跡と花火を先に
+  drawingContext.globalCompositeOperation = 'lighter';
+
+  for (const b of boids) {
+    b.flock(boids);
+    b.react(mouseAttractor, mouseRepeller);
+    b.update();
+    b.drawTrail();
+  }
+
+  // 花火スパーク
+  for (let i = sparks.length - 1; i >= 0; i--) {
+    sparks[i].update();
+    sparks[i].draw();
+    if (sparks[i].isDead()) sparks.splice(i, 1);
+  }
+
+  // 本体はもう少し硬い描画に戻す
+  drawingContext.globalCompositeOperation = 'source-over';
+  for (const b of boids) b.draw();
+
+  // マウスポインタの表示（虹色で脈動）
+  if (mouseAttractor) {
+    const [r, g, bb] = hsvToRgb((globalHue + 120) % 360, 1, 1);
+    noFill();
+    stroke(r, g, bb, 200);
+    strokeWeight(2);
+    circle(mouseX, mouseY, 40 + sin(frameCount * 0.2) * 10);
+  }
+  if (mouseRepeller) {
+    const [r, g, bb] = hsvToRgb((globalHue + 300) % 360, 1, 1);
+    noFill();
+    stroke(r, g, bb, 220);
+    strokeWeight(2);
+    circle(mouseX, mouseY, 60 + sin(frameCount * 0.3) * 15);
+  }
+
+  document.getElementById('stats').textContent =
+    `個体数: ${boids.length}  |  FPS: ${nf(frameRate(), 2, 0)}  |  色モード: ${COLOR_MODES[colorMode_]}  |  花火: ${sparks.length}`;
+}
+
+function keyPressed() {
+  if (key === ' ') showTrails = !showTrails;
+  if (key === 'r' || key === 'R') resetBoids();
+  if (key === '+' || key === '=') {
+    numBoids = min(numBoids + 50, 1000);
+    for (let i = 0; i < 50; i++) boids.push(new Boid(random(width), random(height)));
+  }
+  if (key === '-' || key === '_') {
+    numBoids = max(numBoids - 50, 50);
+    boids.splice(0, 50);
+  }
+  if (key === 'f' || key === 'F') {
+    // 画面内のランダム位置で花火を3発
+    for (let i = 0; i < 3; i++) {
+      spawnFirework(random(width * 0.1, width * 0.9), random(height * 0.1, height * 0.9), 120);
+    }
+  }
+  if (key === 'm' || key === 'M') {
+    colorMode_ = (colorMode_ + 1) % COLOR_MODES.length;
+  }
+}
+
+function mousePressed() {
+  // クリックした瞬間、小さな花火を散らす
+  spawnFirework(mouseX, mouseY, mouseButton === RIGHT ? 60 : 30);
+  return false; // デフォルトの挙動を抑制
+}
+
+function windowResized() {
+  resizeCanvas(windowWidth, windowHeight);
+}
+
+// 右クリックメニューを無効化
+document.addEventListener('contextmenu', e => e.preventDefault());
+</script>
+</body>
+</html>

@@ -1,0 +1,512 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>フラクタル樹と季節の風</title>
+<style>
+  body { margin: 0; overflow: hidden; background: #000; font-family: sans-serif; color: #fff; user-select: none; }
+  canvas { display: block; }
+  #ui {
+    position: fixed; top: 10px; left: 10px;
+    background: rgba(0,0,0,0.45); padding: 12px 16px; border-radius: 10px;
+    font-size: 12px; line-height: 1.7; backdrop-filter: blur(6px);
+    box-shadow: 0 4px 20px rgba(0,0,0,0.4);
+  }
+  #ui h3 { margin: 0 0 6px; font-size: 13px; color: #fc8; }
+  #ui .key { color: #8cf; font-weight: bold; }
+  #status {
+    position: fixed; top: 10px; right: 10px;
+    background: rgba(0,0,0,0.45); padding: 10px 14px; border-radius: 10px;
+    font-size: 12px; backdrop-filter: blur(6px); line-height: 1.6;
+  }
+  #status .label { color: #aaa; }
+  #status .value { color: #fff; font-weight: bold; }
+</style>
+</head>
+<body>
+<div id="ui">
+  <h3>フラクタル樹と季節の風</h3>
+  <div><span class="key">Space</span>：季節を次へ</div>
+  <div><span class="key">↑ / ↓</span>：風を強く／弱く</div>
+  <div><span class="key">R</span>：樹を生え直す</div>
+  <div><span class="key">T</span>：時刻停止／再開</div>
+  <div><span class="key">L</span>：葉を一気に落とす</div>
+  <div><span class="key">クリック</span>：その位置に突風</div>
+</div>
+<div id="status">
+  <div><span class="label">季節</span>：<span class="value" id="season">春</span></div>
+  <div><span class="label">時刻</span>：<span class="value" id="time">--:--</span></div>
+  <div><span class="label">風</span>：<span class="value" id="wind">--</span></div>
+  <div><span class="label">葉</span>：<span class="value" id="leafCount">0</span></div>
+</div>
+<canvas id="cv"></canvas>
+
+<script>
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+let W, H;
+function resize() {
+  W = cv.width = window.innerWidth;
+  H = cv.height = window.innerHeight;
+}
+resize();
+window.addEventListener('resize', () => { resize(); regrowTree(); });
+
+// ---------- 状態 ----------
+const SEASONS = [
+  { name: '春', tag: 'spring' },
+  { name: '夏', tag: 'summer' },
+  { name: '秋', tag: 'autumn' },
+  { name: '冬', tag: 'winter' },
+];
+let seasonIdx = 0;
+let windStrength = 1.0;        // ユーザ操作による風倍率
+let timePaused = false;
+let dayTime = 0.3;             // 0..1 の一日サイクル
+let gusts = [];                // クリックで発生する突風
+let fallingLeaves = [];
+let snow = [];
+
+// ---------- シンプルな 1D ノイズ（繰り返し可） ----------
+const noiseSeed = Array.from({ length: 256 }, () => Math.random());
+function smoothNoise(t) {
+  const i = Math.floor(t);
+  const f = t - i;
+  const a = noiseSeed[((i % 256) + 256) % 256];
+  const b = noiseSeed[(((i + 1) % 256) + 256) % 256];
+  const u = f * f * (3 - 2 * f);
+  return a * (1 - u) + b * u;
+}
+function fbm(t) {
+  return smoothNoise(t) * 0.6 + smoothNoise(t * 2.3) * 0.3 + smoothNoise(t * 4.7) * 0.1;
+}
+
+// ---------- 樹の構築（静的に枝データを作る） ----------
+// 各枝は { x,y,len,angle,thick,depth,leafSpots:[{ox,oy}] } を持つ
+let branches = [];
+let leavesOnTree = []; // { branchIndex, ox, oy, angleJitter, hueOffset, age }
+
+function regrowTree() {
+  branches = [];
+  leavesOnTree = [];
+  fallingLeaves = [];
+  const rootX = W / 2 + (Math.random() - 0.5) * 60;
+  const rootY = H - 40;
+  const firstLen = Math.min(H * 0.25, 220) * (0.9 + Math.random() * 0.2);
+  grow(rootX, rootY, -Math.PI / 2, firstLen, 14, 0);
+}
+
+function grow(x, y, angle, len, thick, depth) {
+  if (depth > 11 || len < 4) return;
+  const idx = branches.length;
+  branches.push({ x, y, angle, len, thick, depth, swayPhase: Math.random() * Math.PI * 2 });
+  const ex = x + Math.cos(angle) * len;
+  const ey = y + Math.sin(angle) * len;
+
+  // 枝先なら葉をつける
+  if (depth >= 5) {
+    const leafN = depth >= 8 ? 4 + Math.floor(Math.random() * 4) : 1 + Math.floor(Math.random() * 3);
+    for (let i = 0; i < leafN; i++) {
+      leavesOnTree.push({
+        branchIndex: idx,
+        t: 0.5 + Math.random() * 0.5, // 枝の 0..1 の位置
+        ox: (Math.random() - 0.5) * 8,
+        oy: (Math.random() - 0.5) * 8,
+        angleJitter: Math.random() * Math.PI * 2,
+        hueOffset: (Math.random() - 0.5) * 30,
+        alive: true,
+      });
+    }
+  }
+
+  // 分岐：2〜3 本、角度と長さにばらつき
+  const branchCount = depth < 2 ? 2 : (Math.random() < 0.25 ? 3 : 2);
+  for (let i = 0; i < branchCount; i++) {
+    const spread = 0.35 + Math.random() * 0.3;
+    const a = angle + (i - (branchCount - 1) / 2) * spread + (Math.random() - 0.5) * 0.2;
+    const l = len * (0.68 + Math.random() * 0.15);
+    grow(ex, ey, a, l, thick * 0.72, depth + 1);
+  }
+}
+
+// ---------- 季節パレット ----------
+function skyGradient(time) {
+  // time 0..1  0=真夜中 0.25=朝 0.5=昼 0.75=夕方
+  // 4 段階を補間
+  const phases = [
+    { t: 0.0,  top: [8, 10, 28],    bot: [20, 16, 48]   }, // 夜
+    { t: 0.22, top: [250, 180, 130], bot: [255, 220, 190]}, // 朝
+    { t: 0.5,  top: [120, 180, 240], bot: [200, 230, 250]}, // 昼
+    { t: 0.78, top: [240, 120, 100], bot: [120, 60, 120] }, // 夕
+    { t: 1.0,  top: [8, 10, 28],    bot: [20, 16, 48]   }, // 夜へ
+  ];
+  let a = phases[0], b = phases[1];
+  for (let i = 0; i < phases.length - 1; i++) {
+    if (time >= phases[i].t && time <= phases[i + 1].t) { a = phases[i]; b = phases[i + 1]; break; }
+  }
+  const k = (time - a.t) / (b.t - a.t);
+  const mix = (x, y) => Math.round(x + (y - x) * k);
+  return {
+    top: a.top.map((v, i) => mix(v, b.top[i])),
+    bot: a.bot.map((v, i) => mix(v, b.bot[i])),
+  };
+}
+
+function seasonTint(season) {
+  switch (season) {
+    case 'spring': return { overlay: 'rgba(255, 200, 230, 0.06)' };
+    case 'summer': return { overlay: 'rgba(150, 255, 200, 0.04)' };
+    case 'autumn': return { overlay: 'rgba(255, 160, 80, 0.08)' };
+    case 'winter': return { overlay: 'rgba(200, 220, 255, 0.10)' };
+  }
+}
+
+function leafColor(season, hueOffset) {
+  let h, s, l;
+  if (season === 'spring')      { h = 340 + hueOffset; s = 70; l = 78; }       // 桜ピンク
+  else if (season === 'summer') { h = 110 + hueOffset; s = 55; l = 45; }       // 緑
+  else if (season === 'autumn') { h = 20  + hueOffset * 0.8; s = 85; l = 55; } // 紅葉
+  else                          { h = 210 + hueOffset; s = 30; l = 90; }       // 冬=ほぼ白
+  return `hsl(${h}, ${s}%, ${l}%)`;
+}
+
+function branchColor(season) {
+  if (season === 'winter') return '#4a3a30';
+  if (season === 'autumn') return '#5a3a25';
+  return '#3a2820';
+}
+
+// ---------- 風と揺れ ----------
+function windAt(t, x) {
+  // 全体風：ゆっくり周期 + ノイズ + 高さ依存
+  const base = Math.sin(t * 0.0007) * 0.5 + fbm(t * 0.003 + x * 0.001) - 0.5;
+  let gustBoost = 0;
+  for (const g of gusts) {
+    const age = t - g.birth;
+    if (age < 0 || age > 1200) continue;
+    const dx = x - g.x;
+    const falloff = Math.exp(-dx * dx / (180 * 180));
+    const pulse = Math.exp(-age / 400) * Math.sin(age * 0.02);
+    gustBoost += g.sign * pulse * falloff * 3;
+  }
+  return (base * 1.6 + gustBoost) * windStrength;
+}
+
+// ---------- 樹の描画（親の揺れが子に累積するように） ----------
+function drawTree(t, season) {
+  const color = branchColor(season);
+  // 各枝の終端座標を計算しながら描く。親の「揺れ」を子に引き継ぐために
+  // endPos[i] と endAngle[i] を配列に持つ。
+  const endPos = new Array(branches.length);
+  const parentAngleOffset = new Array(branches.length).fill(0);
+
+  for (let i = 0; i < branches.length; i++) {
+    const b = branches[i];
+    // 親の枝を線形検索（depth-1 で一つ前の同じ系統）→ ここでは単純化して
+    // 「自分より前で、深さが一つ浅く、終端座標が自分の始点に近い枝」を親とみなす
+    // ただし樹は再帰で push されているので、親を構築時に保存しておくともっと早い
+    // ここでは簡便のため親 index を初回に事前計算しておく
+  }
+
+  // 親 index を初回のみ計算してキャッシュ
+  if (!branches._parentsCached) {
+    const stack = [];
+    for (let i = 0; i < branches.length; i++) {
+      const b = branches[i];
+      while (stack.length && branches[stack[stack.length - 1]].depth >= b.depth) stack.pop();
+      b.parent = stack.length ? stack[stack.length - 1] : -1;
+      stack.push(i);
+    }
+    branches._parentsCached = true;
+  }
+
+  // 枝ごとに揺れを計算し、始点/終点を補正
+  const swayed = new Array(branches.length);
+  for (let i = 0; i < branches.length; i++) {
+    const b = branches[i];
+    // 風による揺れ量（depth が深い＝細い枝ほど大きく揺れる）
+    const wind = windAt(t, b.x);
+    const depthFactor = Math.pow(b.depth / 11, 1.5) + 0.05;
+    const sway = wind * depthFactor * 0.08 + Math.sin(t * 0.003 + b.swayPhase) * 0.01 * depthFactor;
+    let startX = b.x, startY = b.y, baseAngle = b.angle;
+    if (b.parent >= 0) {
+      // 親の終端から始まる
+      startX = swayed[b.parent].ex;
+      startY = swayed[b.parent].ey;
+      // 親の回転を引き継ぐ
+      baseAngle = b.angle + swayed[b.parent].accumAngle;
+    }
+    const angle = baseAngle + sway;
+    const ex = startX + Math.cos(angle) * b.len;
+    const ey = startY + Math.sin(angle) * b.len;
+    const accumAngle = (b.parent >= 0 ? swayed[b.parent].accumAngle : 0) + sway;
+    swayed[i] = { sx: startX, sy: startY, ex, ey, angle, accumAngle };
+  }
+
+  // 描画：太い枝から細い枝へ（depth 順）
+  ctx.strokeStyle = color;
+  ctx.lineCap = 'round';
+  for (let i = 0; i < branches.length; i++) {
+    const b = branches[i];
+    const s = swayed[i];
+    ctx.lineWidth = Math.max(1, b.thick);
+    ctx.beginPath();
+    ctx.moveTo(s.sx, s.sy);
+    ctx.lineTo(s.ex, s.ey);
+    ctx.stroke();
+  }
+
+  return swayed;
+}
+
+// ---------- 葉の描画 ----------
+function drawLeaves(swayed, season, t) {
+  if (season === 'winter') return; // 冬は裸
+  for (const leaf of leavesOnTree) {
+    if (!leaf.alive) continue;
+    const s = swayed[leaf.branchIndex];
+    if (!s) continue;
+    const lx = s.sx + (s.ex - s.sx) * leaf.t + leaf.ox;
+    const ly = s.sy + (s.ey - s.sy) * leaf.t + leaf.oy;
+    const size = season === 'spring' ? 4 : season === 'autumn' ? 5 : 4.5;
+    ctx.fillStyle = leafColor(season, leaf.hueOffset);
+    ctx.beginPath();
+    ctx.arc(lx, ly, size + Math.sin(t * 0.005 + leaf.angleJitter) * 0.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+// ---------- 落ち葉 ----------
+function spawnFallingLeaf(x, y, season, hueOffset) {
+  fallingLeaves.push({
+    x, y,
+    vx: 0,
+    vy: 0.2 + Math.random() * 0.4,
+    rot: Math.random() * Math.PI * 2,
+    vr: (Math.random() - 0.5) * 0.05,
+    hue: hueOffset,
+    season,
+    life: 1.0,
+    size: 3 + Math.random() * 2,
+  });
+}
+
+function updateFallingLeaves(t) {
+  for (let i = fallingLeaves.length - 1; i >= 0; i--) {
+    const L = fallingLeaves[i];
+    const w = windAt(t, L.x);
+    L.vx += w * 0.02;
+    L.vy += 0.008;
+    L.vx *= 0.98;
+    L.vy = Math.min(L.vy, 2.2);
+    L.x += L.vx + Math.sin(t * 0.003 + L.rot) * 0.5;
+    L.y += L.vy;
+    L.rot += L.vr;
+    if (L.y > H - 10) { L.life -= 0.02; L.vy = 0; }
+    if (L.life <= 0 || L.y > H + 20) fallingLeaves.splice(i, 1);
+  }
+}
+
+function drawFallingLeaves() {
+  for (const L of fallingLeaves) {
+    ctx.save();
+    ctx.translate(L.x, L.y);
+    ctx.rotate(L.rot);
+    ctx.globalAlpha = L.life;
+    ctx.fillStyle = leafColor(L.season, L.hue);
+    ctx.beginPath();
+    ctx.ellipse(0, 0, L.size, L.size * 0.6, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ---------- 雪 ----------
+function updateSnow(t) {
+  if (SEASONS[seasonIdx].tag === 'winter' && snow.length < 260) {
+    if (Math.random() < 0.4) {
+      snow.push({
+        x: Math.random() * W,
+        y: -10,
+        vy: 0.4 + Math.random() * 0.8,
+        r: 1 + Math.random() * 2,
+        phase: Math.random() * Math.PI * 2,
+      });
+    }
+  }
+  for (let i = snow.length - 1; i >= 0; i--) {
+    const s = snow[i];
+    const w = windAt(t, s.x);
+    s.x += w * 0.3 + Math.sin(t * 0.002 + s.phase) * 0.3;
+    s.y += s.vy;
+    if (s.y > H + 5 || s.x < -20 || s.x > W + 20) snow.splice(i, 1);
+  }
+}
+
+function drawSnow() {
+  ctx.fillStyle = 'rgba(240,250,255,0.9)';
+  for (const s of snow) {
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+// ---------- 葉の自然落下（季節によって挙動が変わる） ----------
+function maybeDropLeaves(t, season) {
+  // 秋は高頻度、春は花びらがちらほら、夏はたまに、冬は既に落葉済み
+  let prob;
+  if (season === 'autumn') prob = 0.15;
+  else if (season === 'spring') prob = 0.05;
+  else if (season === 'summer') prob = 0.005;
+  else return;
+
+  if (Math.random() < prob) {
+    const candidates = leavesOnTree.filter(l => l.alive);
+    if (!candidates.length) return;
+    const leaf = candidates[Math.floor(Math.random() * candidates.length)];
+    leaf.alive = false;
+    // 枝の現在位置を使う
+    // ここでは最後に描画した swayed を参照したいが、描画関数の外からは無いので
+    // 次フレームで描画時に spawn する設計にしてもよい。
+    // 簡略化：branches[idx] の元の位置を使う
+    const b = branches[leaf.branchIndex];
+    const lx = b.x + Math.cos(b.angle) * b.len * leaf.t + leaf.ox;
+    const ly = b.y + Math.sin(b.angle) * b.len * leaf.t + leaf.oy;
+    spawnFallingLeaf(lx, ly, season, leaf.hueOffset);
+  }
+}
+
+function shakeOffAllLeaves(season) {
+  for (const leaf of leavesOnTree) {
+    if (!leaf.alive) continue;
+    leaf.alive = false;
+    const b = branches[leaf.branchIndex];
+    const lx = b.x + Math.cos(b.angle) * b.len * leaf.t + leaf.ox;
+    const ly = b.y + Math.sin(b.angle) * b.len * leaf.t + leaf.oy;
+    spawnFallingLeaf(lx, ly, season, leaf.hueOffset);
+  }
+}
+
+// ---------- 季節切替時に葉の状態を戻す ----------
+function onSeasonChange() {
+  for (const leaf of leavesOnTree) leaf.alive = true;
+  if (SEASONS[seasonIdx].tag === 'winter') {
+    // 冬は全て落とす
+    for (const leaf of leavesOnTree) leaf.alive = false;
+  }
+}
+
+// ---------- 入力 ----------
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space') {
+    seasonIdx = (seasonIdx + 1) % SEASONS.length;
+    onSeasonChange();
+    e.preventDefault();
+  } else if (e.key === 'ArrowUp') {
+    windStrength = Math.min(5, windStrength + 0.2);
+  } else if (e.key === 'ArrowDown') {
+    windStrength = Math.max(0, windStrength - 0.2);
+  } else if (e.key === 'r' || e.key === 'R') {
+    regrowTree();
+  } else if (e.key === 't' || e.key === 'T') {
+    timePaused = !timePaused;
+  } else if (e.key === 'l' || e.key === 'L') {
+    shakeOffAllLeaves(SEASONS[seasonIdx].tag);
+  }
+});
+
+cv.addEventListener('click', (e) => {
+  gusts.push({
+    x: e.clientX,
+    birth: performance.now(),
+    sign: e.clientX < W / 2 ? 1 : -1,
+  });
+  if (gusts.length > 8) gusts.shift();
+});
+
+// ---------- 地面 ----------
+function drawGround(season) {
+  const grd = ctx.createLinearGradient(0, H - 60, 0, H);
+  if (season === 'winter') {
+    grd.addColorStop(0, 'rgba(230, 240, 255, 0.7)');
+    grd.addColorStop(1, 'rgba(200, 220, 255, 1)');
+  } else if (season === 'autumn') {
+    grd.addColorStop(0, 'rgba(100, 70, 40, 0.6)');
+    grd.addColorStop(1, 'rgba(60, 40, 25, 1)');
+  } else {
+    grd.addColorStop(0, 'rgba(60, 90, 50, 0.6)');
+    grd.addColorStop(1, 'rgba(30, 60, 30, 1)');
+  }
+  ctx.fillStyle = grd;
+  ctx.fillRect(0, H - 40, W, 40);
+}
+
+// ---------- メインループ ----------
+function draw() {
+  const t = performance.now();
+
+  if (!timePaused) dayTime = (dayTime + 0.00008) % 1;
+
+  // 空
+  const sky = skyGradient(dayTime);
+  const grd = ctx.createLinearGradient(0, 0, 0, H);
+  grd.addColorStop(0, `rgb(${sky.top.join(',')})`);
+  grd.addColorStop(1, `rgb(${sky.bot.join(',')})`);
+  ctx.fillStyle = grd;
+  ctx.fillRect(0, 0, W, H);
+
+  // 季節の淡いオーバーレイ
+  ctx.fillStyle = seasonTint(SEASONS[seasonIdx].tag).overlay;
+  ctx.fillRect(0, 0, W, H);
+
+  // 夜なら星
+  if (dayTime < 0.18 || dayTime > 0.82) {
+    const nightness = dayTime < 0.5 ? (0.18 - dayTime) / 0.18 : (dayTime - 0.82) / 0.18;
+    ctx.fillStyle = `rgba(255,255,255,${Math.max(0, Math.min(1, nightness)) * 0.8})`;
+    for (let i = 0; i < 80; i++) {
+      const sx = (i * 97 + 31) % W;
+      const sy = ((i * 53 + 11) % (H * 0.6));
+      const tw = 0.7 + Math.sin(t * 0.002 + i) * 0.3;
+      ctx.globalAlpha = nightness * tw * 0.9;
+      ctx.fillRect(sx, sy, 1.5, 1.5);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  drawGround(SEASONS[seasonIdx].tag);
+
+  const swayed = drawTree(t, SEASONS[seasonIdx].tag);
+  drawLeaves(swayed, SEASONS[seasonIdx].tag, t);
+
+  maybeDropLeaves(t, SEASONS[seasonIdx].tag);
+  updateFallingLeaves(t);
+  drawFallingLeaves();
+
+  updateSnow(t);
+  drawSnow();
+
+  // 突風の寿命管理
+  const now = performance.now();
+  gusts = gusts.filter(g => now - g.birth < 1200);
+
+  // ステータス表示更新（軽めに）
+  if ((t | 0) % 8 === 0) {
+    document.getElementById('season').textContent = SEASONS[seasonIdx].name;
+    const hours = Math.floor(dayTime * 24);
+    const mins = Math.floor((dayTime * 24 - hours) * 60);
+    document.getElementById('time').textContent = `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}`;
+    const ws = windAt(t, W / 2);
+    document.getElementById('wind').textContent = `${ws.toFixed(2)} (x${windStrength.toFixed(1)})`;
+    document.getElementById('leafCount').textContent = fallingLeaves.length + snow.length;
+  }
+
+  requestAnimationFrame(draw);
+}
+
+regrowTree();
+draw();
+</script>
+</body>
+</html>
